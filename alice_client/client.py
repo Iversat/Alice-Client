@@ -212,7 +212,7 @@ class YandexAliceClient:
         try:
             if ws is not None:
                 async for message in ws:
-                    self._retries = 0
+                    # Keep the retry budget until this socket has remained stable; the reset is handled below.
                     await self._on_message(message)
         except asyncio.CancelledError:
             raise
