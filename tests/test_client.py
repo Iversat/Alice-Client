@@ -39,6 +39,31 @@ async def test_immediate_response_is_registered_before_send():
     assert client._active_requests == client._active_streams == {}
 
 
+@pytest.mark.parametrize("change_account", [False, True])
+async def test_inflight_reply_cannot_restore_reset_session(change_account):
+    sent = []
+
+    async def reply(client, raw):
+        event = json.loads(raw)["event"]
+        sent.append(event["payload"])
+        if len(sent) == 1:
+            if change_account:
+                client.set_oauth_token("new-account")
+            else:
+                client.reset_session()
+        payload = {"header": {"session_id": f"session-{len(sent)}"}, "response": {"text": "ok"}}
+        await client._on_message(
+            json.dumps(directive(event["header"]["messageId"], payload=payload))
+        )
+
+    client = attached_client(reply)
+    await client.send_text("first")
+    await client.send_text("new")
+    await client.send_text("continue")
+    assert "header" not in sent[1]
+    assert sent[2]["header"] == {"session_id": "session-2"}
+
+
 async def test_dialogue_carries_server_session_serializes_turns_and_resets():
     sent = []
 

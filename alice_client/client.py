@@ -90,6 +90,7 @@ class YandexAliceClient:
         self._lifecycle_lock = asyncio.Lock()
         self._dialogue_lock = asyncio.Lock()
         self._session_id: str | None = None
+        self._session_generation = 0
 
     @property
     def connected(self) -> bool:
@@ -102,6 +103,7 @@ class YandexAliceClient:
     def reset_session(self) -> None:
         """Start a new dialogue on the next request; never store server state on disk."""
         self._session_id = None
+        self._session_generation += 1
 
     async def __aenter__(self) -> YandexAliceClient:
         await self.connect()
@@ -356,6 +358,7 @@ class YandexAliceClient:
         }
         if self.oauth_token:
             payload["request"]["additional_options"] = {"oauth_token": self.oauth_token}
+        generation = self._session_generation
         if self._session_id:
             payload["header"] = {"session_id": self._session_id}
         result = await self._request(
@@ -373,7 +376,12 @@ class YandexAliceClient:
                     raise YandexAliceClientError("Некорректный формат VinsResponse.")
                 header = body.get("header")
                 session_id = header.get("session_id") if isinstance(header, dict) else None
-                if isinstance(session_id, str) and 0 < len(session_id) <= 4096:
+                # A reset or account change may have happened while waiting for the reply.
+                if (
+                    generation == self._session_generation
+                    and isinstance(session_id, str)
+                    and 0 < len(session_id) <= 4096
+                ):
                     self._session_id = session_id
                 response = value
                 break

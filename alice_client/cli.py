@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from .asr import YandexASRClient
-from .audio import input_chunks, play_audio
-from .auth import OAuthToken, TokenStore, YandexAuth, check_access, get_token
+from .audio import ReplyAudioWriter, input_chunks, play_audio
+from .auth import AuthError, OAuthToken, TokenStore, YandexAuth, check_access, get_token
 from .client import DEFAULT_SERVER_URL, YandexAliceClient, YandexAliceClientError, positive_timeout
 from .env_auth import file_token, setting
 from .voice import run_local_asr, run_voice
@@ -79,7 +79,7 @@ async def read_line(prompt: str) -> str:
 
 async def run_chat(args: argparse.Namespace, token: str | None) -> None:
     async with YandexAliceClient(args.server, token, request_timeout=args.timeout) as client:
-        index = 0
+        replies = ReplyAudioWriter(Path("responses"))
         while True:
             if args.text is not None:
                 text = args.text
@@ -96,6 +96,9 @@ async def run_chat(args: argparse.Namespace, token: str | None) -> None:
                     continue
                 if not text:
                     continue
+                if not client.connected:
+                    await client.connect()
+                    await client.synchronize_state()
             # Request speech separately for servers that omit inline audio.
             result = await client.send_text(text, is_tts_response=False)
             payload = result["response_payload"]
@@ -104,11 +107,19 @@ async def run_chat(args: argparse.Namespace, token: str | None) -> None:
                 json.dumps(payload, ensure_ascii=False) if args.json else f"Алиса › {text_output}"
             )
             if args.audio:
-                audio = result["audio"] or await client.tts(text_output)
-                index += 1
-                output = args.output or Path("responses") / f"reply-{index:03d}.opus"
-                path = save_audio_to_file(audio, output)
-                print(f"Аудио: {path}", file=sys.stderr if args.json else sys.stdout)
+                try:
+                    audio = result["audio"] or await client.tts(text_output)
+                    path = (
+                        save_audio_to_file(audio, args.output)
+                        if args.output
+                        else replies.save(audio)
+                    )
+                except (YandexAliceClientError, OSError) as error:
+                    if args.text is not None:
+                        raise
+                    print(f"Озвучивание недоступно ({type(error).__name__}).", file=sys.stderr)
+                else:
+                    print(f"Аудио: {path}", file=sys.stderr if args.json else sys.stdout)
             if args.text is not None:
                 return
 
@@ -277,6 +288,26 @@ def run_auth(args: argparse.Namespace) -> int:
         result = check_access(token)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if all(item["ok"] for item in result.values()) else 1
+    if action == "status":
+        saved_file = file_token()
+        store_error = None
+        try:
+            saved = TokenStore().load()
+        except AuthError as error:
+            saved = None
+            store_error = error.code
+        status = {
+            "environment_token": bool(os.getenv("YANDEX_OAUTH_TOKEN", "").strip()),
+            "stored_token": None if store_error else saved is not None,
+            "env_file_token": saved_file is not None,
+            "env_file_expired": saved_file.expired if saved_file else None,
+            "expired": saved.expired if saved else None,
+            "scope": saved.scope if saved else None,
+        }
+        if store_error:
+            status["store_error"] = store_error
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
     store = TokenStore()
     if action == "login":
         wait = positive_timeout(args.wait)
@@ -306,23 +337,6 @@ def run_auth(args: argparse.Namespace) -> int:
             print("YANDEX_OAUTH_TOKEN всё ещё задан в окружении и имеет приоритет.")
         if file_token():
             print("Токен в .env не удалён и продолжит использоваться клиентом.")
-    elif action == "status":
-        saved = store.load()
-        saved_file = file_token()
-        print(
-            json.dumps(
-                {
-                    "environment_token": bool(os.getenv("YANDEX_OAUTH_TOKEN", "").strip()),
-                    "stored_token": saved is not None,
-                    "env_file_token": saved_file is not None,
-                    "env_file_expired": saved_file.expired if saved_file else None,
-                    "expired": saved.expired if saved else None,
-                    "scope": saved.scope if saved else None,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
     elif action == "refresh":
         saved = store.load()
         if not saved or not saved.client_id:

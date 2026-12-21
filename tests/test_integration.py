@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from websockets.asyncio.server import serve
 
-from alice_client import YandexAliceClient, YandexAliceClientError
+from alice_client import YandexAliceClient, YandexAliceClientError, cli
 from alice_client.sync import YandexAliceClientPython
 
 
@@ -61,6 +62,33 @@ async def test_real_remote_clean_close_fails_pending_promptly():
                 await asyncio.wait_for(client.send_text("hello"), 1)
         finally:
             await client.close()
+
+
+async def test_chat_resumes_after_server_disconnects_during_tts(monkeypatch):
+    messages = []
+
+    async def handler(socket):
+        async for raw in socket:
+            event = json.loads(raw)["event"]
+            header = event["header"]
+            if header["name"] == "SynchronizeState":
+                continue
+            if header["name"] == "Generate":
+                await socket.close()
+                return
+            messages.append(event["payload"]["request"]["event"]["text"])
+            directive = {
+                "header": {"name": "VinsResponse", "refMessageId": header["messageId"]},
+                "payload": {"response": {"text": "Ответ"}},
+            }
+            await socket.send(json.dumps({"directive": directive}))
+
+    monkeypatch.setattr(cli, "read_line", AsyncMock(side_effect=["один", "два", "exit"]))
+    async with serve(handler, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        args = cli.build_parser().parse_args(["chat", "--audio", "--server", url])
+        await cli.run_chat(args, None)
+    assert messages == ["один", "два"]
 
 
 async def test_synchronous_adapter_uses_real_websocket_and_stops_thread(local_server):

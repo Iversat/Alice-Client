@@ -14,6 +14,33 @@ RATE = 16000
 BLOCK = 800
 
 
+class ReplyAudioWriter:
+    """Reserve numbered filenames exclusively, including across simultaneous clients."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.index = 0
+
+    def save(self, audio: bytes) -> Path:
+        if not audio:
+            raise ValueError("Нет аудиоданных для сохранения.")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        while True:
+            self.index += 1
+            path = self.directory / f"reply-{self.index:03d}.opus"
+            try:
+                stream = path.open("xb")
+            except FileExistsError:
+                continue
+            try:
+                with stream:
+                    stream.write(audio)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+            return path
+
+
 def dependencies():
     try:
         import numpy as np
