@@ -3,6 +3,7 @@
 from .auth import YandexAuth, get_token
 from .client import (
     DEFAULT_SERVER_URL,
+    AliceConnectionError,
     AliceTimeoutError,
     YandexAliceClient,
     YandexAliceClientError,
@@ -10,6 +11,7 @@ from .client import (
 
 __all__ = [
     "DEFAULT_SERVER_URL",
+    "AliceConnectionError",
     "AliceTimeoutError",
     "YandexAliceClient",
     "YandexAliceClientError",

@@ -8,7 +8,7 @@ import logging
 import math
 import time
 import uuid
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 DEFAULT_SERVER_URL = "wss://uniproxy.alice.ya.ru/uni.ws"
 LOGGER = logging.getLogger(__name__)
+RECONNECT_DELAYS = (0.25, 0.5, 1.0)
 
 
 class YandexAliceClientError(Exception):
@@ -27,6 +28,10 @@ class YandexAliceClientError(Exception):
 
 class AliceTimeoutError(YandexAliceClientError, TimeoutError):
     """A request did not finish before its deadline."""
+
+
+class AliceConnectionError(YandexAliceClientError):
+    """The socket was lost and the last request may have reached the server."""
 
 
 @dataclass
@@ -87,13 +92,21 @@ class YandexAliceClient:
         self._active_requests: dict[str, _Pending] = {}
         self._active_streams: dict[int, _Stream] = {}
         self._receive_loop_task: asyncio.Task | None = None
+        self._ready = asyncio.Event()
+        self._ready.set()
+        self._state = ("ru-RU", "levitan")
+        self._retries = 0
         self._lifecycle_lock = asyncio.Lock()
         self._dialogue_lock = asyncio.Lock()
         self._session_id: str | None = None
 
     @property
     def connected(self) -> bool:
-        return self._is_connected and self._ws is not None
+        return self._ready.is_set() and self._is_connected and self._ws is not None
+
+    @property
+    def reconnecting(self) -> bool:
+        return not self._ready.is_set()
 
     def set_oauth_token(self, token: str | None) -> None:
         self.reset_session()
@@ -115,35 +128,91 @@ class YandexAliceClient:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    async def _open_socket(self) -> ClientConnection:
+        try:
+            return await connect(
+                self.server_url,
+                open_timeout=self.request_timeout,
+                close_timeout=3,
+                ping_interval=25,
+                ping_timeout=15,
+                max_size=2 * 1024 * 1024,
+            )
+        except Exception as error:
+            raise YandexAliceClientError(
+                f"Не удалось открыть WebSocket ({type(error).__name__})."
+            ) from None
+
     async def connect(self) -> None:
         async with self._lifecycle_lock:
             if self.connected:
                 return
-            # Finish a previous receiver before reusing this instance.
-            await self._close()
-            try:
-                self._ws = await connect(
-                    self.server_url,
-                    open_timeout=self.request_timeout,
-                    close_timeout=3,
-                    ping_interval=25,
-                    ping_timeout=15,
-                    max_size=2 * 1024 * 1024,
+            if self._receive_loop_task is None or self._receive_loop_task.done():
+                await self._close()
+                self._ws = await self._open_socket()
+                self._is_connected = True
+                self._receive_loop_task = asyncio.create_task(
+                    self._run_connection(), name="alice-receiver"
                 )
-            except Exception as error:
-                raise YandexAliceClientError(
-                    f"Не удалось открыть WebSocket ({type(error).__name__})."
-                ) from None
-            self._is_connected = True
-            self._receive_loop_task = asyncio.create_task(
-                self._receive_loop(), name="alice-receiver"
-            )
+                return
+        await self._wait_connected()
+
+    async def _wait_connected(self) -> None:
+        # All callers wait for the same receiver. Cancelling one caller leaves it running.
+        await self._ready.wait()
+        if not self.connected:
+            raise YandexAliceClientError("WebSocket не подключён.")
+
+    async def _run_connection(self) -> None:
+        """One receiver owns every replacement socket until close() cancels it."""
+        self._retries = 0
+        try:
+            while True:
+                started = asyncio.get_running_loop().time()
+                await self._receive_loop()
+                self._ready.clear()
+                # A server accepting and immediately closing sockets must exhaust the budget.
+                if asyncio.get_running_loop().time() - started >= 10:
+                    self._retries = 0
+                await self._close_socket()
+                try:
+                    async with asyncio.timeout(self.request_timeout):
+                        await self._reconnect()
+                except (TimeoutError, YandexAliceClientError):
+                    LOGGER.warning("Не удалось восстановить соединение с Алисой.")
+                    return
+                self._ready.set()
+        finally:
+            self._is_connected = False
+            self._ready.set()
+            await self._close_socket()
+
+    async def _close_socket(self) -> None:
+        if self._ws is not None:
+            with suppress(Exception):
+                await self._ws.close()
+            self._ws = None
+
+    async def _reconnect(self) -> None:
+        while self._retries < len(RECONNECT_DELAYS):
+            delay = RECONNECT_DELAYS[self._retries]
+            self._retries += 1
+            await asyncio.sleep(delay)
+            try:
+                self._ws = await self._open_socket()
+                self._is_connected = True
+                await self._send_state(*self._state)
+                return
+            except YandexAliceClientError:
+                await self._close_socket()
+        raise YandexAliceClientError("Исчерпаны попытки переподключения.")
 
     async def _receive_loop(self) -> None:
         ws = self._ws
         try:
             if ws is not None:
                 async for message in ws:
+                    # Keep the retry budget until this socket has remained stable; the reset is handled below.
                     await self._on_message(message)
         except asyncio.CancelledError:
             raise
@@ -153,12 +222,15 @@ class YandexAliceClient:
             LOGGER.warning("Receiver stopped (%s)", type(error).__name__)
         finally:
             self._is_connected = False
-            self._fail_pending("Соединение закрыто до завершения запроса.")
+            self._fail_pending("Соединение закрыто до завершения запроса.", AliceConnectionError)
             self._active_streams.clear()
 
-    def _fail_pending(self, message: str) -> None:
+    def _fail_pending(
+        self, message: str, error_type: type[YandexAliceClientError] = YandexAliceClientError
+    ) -> None:
         for request in self._active_requests.values():
-            self._reject(request, message)
+            if not request.future.done():
+                request.future.set_exception(error_type(message))
 
     @staticmethod
     def _reject(request: _Pending, message: str) -> None:
@@ -174,8 +246,6 @@ class YandexAliceClient:
         message_id: str | None = None,
         stream_id: int | None = None,
     ) -> str:
-        if not self.connected:
-            raise YandexAliceClientError("WebSocket не подключён.")
         message_id = message_id or str(uuid.uuid4())
         header = {"namespace": namespace, "name": name, "messageId": message_id}
         if stream_id is not None:
@@ -184,15 +254,31 @@ class YandexAliceClient:
         return message_id
 
     async def _send_raw(self, message: str | bytes) -> None:
-        if not self.connected or self._ws is None:
+        ws = self._ws
+        if not self._is_connected or ws is None:
             raise YandexAliceClientError("WebSocket не подключён.")
         try:
             async with asyncio.timeout(self.request_timeout):
-                await self._ws.send(message)
+                await ws.send(message)
         except Exception as error:
-            self._is_connected = False
-            self._fail_pending("Соединение потеряно при отправке.")
-            raise YandexAliceClientError(f"Ошибка отправки ({type(error).__name__}).") from None
+            if self._ws is ws:
+                self._is_connected = False
+                self._fail_pending("Соединение потеряно при отправке.", AliceConnectionError)
+                if self._receive_loop_task is not None:
+                    self._ready.clear()
+                with suppress(Exception):
+                    await ws.close()
+            raise AliceConnectionError(f"Ошибка отправки ({type(error).__name__}).") from None
+
+    @asynccontextmanager
+    async def _request_window(self):
+        # Waiting for state restoration and receiving the reply share one deadline.
+        try:
+            async with asyncio.timeout(self.request_timeout):
+                await self._wait_connected()
+                yield
+        except TimeoutError:
+            raise AliceTimeoutError("Истекло время ожидания ответа сервера.") from None
 
     async def _request(
         self, namespace: str, name: str, payload: dict[str, Any], needs: set[str]
@@ -206,11 +292,8 @@ class YandexAliceClient:
         # The receiver must find the request even if send() immediately yields a reply.
         self._active_requests[message_id] = pending
         try:
-            async with asyncio.timeout(self.request_timeout):
-                await self._send_event(namespace, name, payload, message_id=message_id)
-                return await pending.future
-        except TimeoutError:
-            raise AliceTimeoutError("Истекло время ожидания ответа сервера.") from None
+            await self._send_event(namespace, name, payload, message_id=message_id)
+            return await pending.future
         finally:
             self._active_requests.pop(message_id, None)
             for stream_id, stream in list(self._active_streams.items()):
@@ -315,6 +398,11 @@ class YandexAliceClient:
 
     async def synchronize_state(self, lang: str = "ru-RU", voice: str = "levitan") -> str:
         """Send client state. This does not confirm successful authentication."""
+        await self._wait_connected()
+        self._state = (lang, voice)
+        return await self._send_state(lang, voice)
+
+    async def _send_state(self, lang: str, voice: str) -> str:
         payload = {
             "uuid": self.device_uuid,
             "lang": lang,
@@ -341,12 +429,12 @@ class YandexAliceClient:
 
     async def send_text(self, text: str, is_tts_response: bool = False) -> dict[str, Any]:
         # Stateful turns must be ordered. TTS requests remain independent.
-        async with self._dialogue_lock:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Текст запроса не может быть пустым.")
+        async with self._dialogue_lock, self._request_window():
             return await self._send_text(text, is_tts_response)
 
     async def _send_text(self, text: str, is_tts_response: bool) -> dict[str, Any]:
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("Текст запроса не может быть пустым.")
         payload = {
             "request": {
                 "voice_session": is_tts_response,
@@ -402,9 +490,10 @@ class YandexAliceClient:
             "quality": quality,
             "text": text,
         }
-        if self.oauth_token:
-            payload["auth_token"] = self.oauth_token
-        result = await self._request("TTS", "Generate", payload, {"audio"})
+        async with self._request_window():
+            if self.oauth_token:
+                payload["auth_token"] = self.oauth_token
+            result = await self._request("TTS", "Generate", payload, {"audio"})
         if not result["audio"]:
             raise YandexAliceClientError("Сервер завершил поток без аудиоданных.")
         return result["audio"]
@@ -415,6 +504,7 @@ class YandexAliceClient:
 
     async def _close(self) -> None:
         self._is_connected = False
+        self._ready.set()
         self._fail_pending("Клиент закрыт.")
         task, self._receive_loop_task = self._receive_loop_task, None
         ws, self._ws = self._ws, None

@@ -9,7 +9,14 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
-from .client import DEFAULT_SERVER_URL, AliceTimeoutError, YandexAliceClient, YandexAliceClientError
+from .client import (
+    DEFAULT_SERVER_URL,
+    LOGGER,
+    AliceConnectionError,
+    AliceTimeoutError,
+    YandexAliceClient,
+    YandexAliceClientError,
+)
 
 RATE = 16000
 CHANNELS = 1
@@ -48,7 +55,8 @@ class YandexASRClient(YandexAliceClient):
             await super()._receive_loop()
         finally:
             if self._utterance_in_progress and self._asr_error is None:
-                self._asr_error = YandexASRClientError("Соединение закрыто во время распознавания.")
+                self._asr_error = AliceConnectionError("Соединение закрыто во время распознавания.")
+            self._utterance_in_progress = False
             self._asr_done.set()
 
     async def _on_directive(self, directive: dict[str, Any]) -> None:
@@ -108,6 +116,28 @@ class YandexASRClient(YandexAliceClient):
             )
         )
 
+    async def _start_utterance(self, message_id: str, stream_id: int) -> None:
+        self._utterance_in_progress = True
+        self._asr_error = None
+        self._asr_done.clear()
+        self._end_sent = False
+        await self._send_event(
+            "ASR",
+            "Recognize",
+            {
+                "asr": {
+                    "lang": self.language,
+                    "topic": "general",
+                    "application": "python_realtime_mic_client",
+                    "format": f"audio/x-pcm;bit=16;rate={RATE}",
+                    "key": self.asr_key,
+                    "advancedASROptions": {"partial_results": True, "capitalize": False},
+                }
+            },
+            message_id=message_id,
+            stream_id=stream_id,
+        )
+
     async def run_realtime_asr(self, audio_queue: asyncio.Queue[bytes | None]) -> None:
         """Consume PCM16 mono chunks; None ends input and waits for the final result."""
         if not self.oauth_token or not self.asr_key:
@@ -120,7 +150,9 @@ class YandexASRClient(YandexAliceClient):
             if not self.connected:
                 await self.connect()
             await self.synchronize_state(lang=self.language)
-            while self.connected:
+            self._asr_error = None
+            while True:
+                await self._wait_connected()
                 # Wait for real audio before opening the next utterance. EOF must
                 # not create an empty ASR request after an already final result.
                 if carry_chunk is None:
@@ -130,38 +162,26 @@ class YandexASRClient(YandexAliceClient):
                         continue
                     try:
                         if first_chunk is None:
+                            if self._asr_error is not None:
+                                raise self._asr_error
                             return
                         if not isinstance(first_chunk, bytes) or len(first_chunk) % 2:
                             raise ValueError("Ожидаются байты PCM16 с чётной длиной.")
                         carry_chunk = first_chunk
                     finally:
                         audio_queue.task_done()
+                    await self._wait_connected()
                 self._current_asr_message_id = str(uuid.uuid4())
                 self._current_stream_id_counter = self._current_stream_id_counter % 0xFFFFFFFF + 1
                 message_id, stream_id = (
                     self._current_asr_message_id,
                     self._current_stream_id_counter,
                 )
-                self._utterance_in_progress = True
-                self._asr_error = None
-                self._asr_done.clear()
-                self._end_sent = False
-                await self._send_event(
-                    "ASR",
-                    "Recognize",
-                    {
-                        "asr": {
-                            "lang": self.language,
-                            "topic": "general",
-                            "application": "python_realtime_mic_client",
-                            "format": f"audio/x-pcm;bit=16;rate={RATE}",
-                            "key": self.asr_key,
-                            "advancedASROptions": {"partial_results": True, "capitalize": False},
-                        }
-                    },
-                    message_id=message_id,
-                    stream_id=stream_id,
-                )
+                try:
+                    await self._start_utterance(message_id, stream_id)
+                except AliceConnectionError:
+                    # The first PCM chunk is still unsent.
+                    continue
                 while self.connected and not self._asr_done.is_set():
                     from_queue = carry_chunk is None
                     if from_queue:
@@ -173,6 +193,8 @@ class YandexASRClient(YandexAliceClient):
                         chunk, carry_chunk = carry_chunk, None
                     try:
                         if chunk is None:
+                            if self._asr_error is not None:
+                                raise self._asr_error
                             await self._send_stream_control(message_id, stream_id)
                             try:
                                 await asyncio.wait_for(self._asr_done.wait(), self.request_timeout)
@@ -190,13 +212,18 @@ class YandexASRClient(YandexAliceClient):
                         if self._asr_done.is_set():
                             carry_chunk = chunk
                             break
-                        await self._send_raw(stream_id.to_bytes(4, "big") + chunk)
+                        try:
+                            await self._send_raw(stream_id.to_bytes(4, "big") + chunk)
+                        except AliceConnectionError as error:
+                            self._asr_error = error
+                            break
                     finally:
                         if from_queue:
                             audio_queue.task_done()
-                if self._asr_error is not None:
+                if isinstance(self._asr_error, AliceConnectionError):
+                    LOGGER.warning("Соединение ASR прервано. Часть фразы могла потеряться.")
+                elif self._asr_error is not None:
                     raise self._asr_error
-            raise YandexASRClientError("Соединение ASR закрыто.")
         finally:
             if self.connected and self._utterance_in_progress and self._current_asr_message_id:
                 with suppress(YandexAliceClientError):
