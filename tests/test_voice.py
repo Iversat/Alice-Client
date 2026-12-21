@@ -8,6 +8,25 @@ from alice_client import cli, voice
 from alice_client.voice import WakeGate
 
 
+@pytest.mark.parametrize("final", ["привет", ""])
+async def test_partial_deduplication_resets_between_phrases(monkeypatch, capsys, final):
+    recognizer = Mock(
+        accept=Mock(side_effect=[None, None, final, None]),
+        partial=Mock(return_value="при"),
+        finish=Mock(return_value="привет"),
+    )
+
+    async def source(args):
+        for _ in range(4):
+            yield b"pcm"
+
+    monkeypatch.setattr(voice, "LocalRecognizer", Mock(return_value=recognizer))
+    monkeypatch.setattr(voice, "input_chunks", source)
+    args = cli.build_parser().parse_args(["asr", "--lang", "ru", "--partial"])
+    await voice.run_local_asr(args)
+    assert capsys.readouterr().err.splitlines().count("… при") == 2
+
+
 def test_trigger_word_boundaries_and_activation_timeout():
     gate = WakeGate(window=10)
     assert gate.consume("сколько времени", 1) is None
@@ -78,12 +97,14 @@ async def test_voice_gate_only_sends_activated_text_and_speaks_real_reply(monkey
     monkeypatch.setattr(voice, "play_audio", playback)
     args = cli.build_parser().parse_args(["voice", "--once", "--output", str(tmp_path)])
     args.wake_word = "алиса"
+    (tmp_path / "reply-001.opus").write_bytes(b"previous")
     await voice.run_voice(args, "test-token")
     client.send_text.assert_awaited_once_with("сколько будет два плюс два")
     client.tts.assert_awaited_once_with("Четыре")
     playback.assert_awaited_once()
     client.close.assert_awaited_once()
-    assert (tmp_path / "reply-001.opus").read_bytes() == b"real-answer-audio"
+    assert (tmp_path / "reply-001.opus").read_bytes() == b"previous"
+    assert (tmp_path / "reply-002.opus").read_bytes() == b"real-answer-audio"
 
 
 async def test_voice_cancellation_closes_capture_and_connection(monkeypatch):

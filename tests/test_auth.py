@@ -207,6 +207,29 @@ def test_cli_login_stores_without_printing_token(monkeypatch, capsys):
     browser.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", ["init", "load"])
+def test_status_reports_other_sources_when_vault_unavailable(
+    monkeypatch, tmp_path, capsys, failure
+):
+    monkeypatch.setenv("YANDEX_OAUTH_TOKEN", "env-secret")
+    (tmp_path / ".env").write_text("YANDEX_OAUTH_TOKEN=file-secret", encoding="utf-8")
+    store = Mock()
+    if failure == "init":
+        store.side_effect = auth.AuthError()
+    else:
+        store.return_value.load.side_effect = auth.AuthError("malformed_response")
+    monkeypatch.setattr(cli, "TokenStore", store)
+    assert cli.main(["auth", "status"]) == 0
+    output = capsys.readouterr()
+    assert "secret" not in output.out + output.err
+    status = json.loads(output.out)
+    assert status["environment_token"] and status["env_file_token"]
+    assert status["stored_token"] is None
+    assert status["store_error"] == (
+        "request_failed" if failure == "init" else "malformed_response"
+    )
+
+
 def test_cli_status_logout_and_explicit_export(capsys):
     auth.TokenStore().save(auth.OAuthToken("private-token"))
     assert cli.main(["auth", "status"]) == 0

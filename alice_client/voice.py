@@ -8,7 +8,7 @@ import sys
 from contextlib import aclosing
 from dataclasses import dataclass
 
-from .audio import input_chunks, play_audio
+from .audio import ReplyAudioWriter, input_chunks, play_audio
 from .client import YandexAliceClient, YandexAliceClientError
 from .local_asr import LocalRecognizer
 
@@ -51,8 +51,10 @@ async def run_local_asr(args, token=None) -> None:
     async with aclosing(input_chunks(args)) as source:
         async for chunk in source:
             text = await recognize(recognizer, "accept", chunk)
-            if text:
-                print(text, flush=True)
+            if text is not None:
+                last_partial = ""
+                if text:
+                    print(text, flush=True)
             elif args.partial:
                 partial = recognizer.partial()
                 if partial and partial != last_partial:
@@ -71,7 +73,7 @@ async def run_voice(args, token) -> None:
     gate = WakeGate(words, args.command_timeout)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + args.duration if args.duration else float("inf")
-    turns = 0
+    replies = ReplyAudioWriter(args.output) if args.output else None
     audio_time = 0.0
     client = YandexAliceClient(args.server, token, request_timeout=args.timeout)
     print(
@@ -81,7 +83,6 @@ async def run_voice(args, token) -> None:
     )
 
     async def dispatch(command):
-        nonlocal turns
         if command.casefold().strip(" .!?") in {"выход", "заверши разговор", "quit", "exit"}:
             return True
         print(f"Вы › {command}", flush=True)
@@ -93,9 +94,8 @@ async def run_voice(args, token) -> None:
         print(f"Алиса › {answer}", flush=True)
         try:
             audio = await client.tts(answer)
-            if args.output:
-                args.output.mkdir(parents=True, exist_ok=True)
-                (args.output / f"reply-{turns + 1:03d}.opus").write_bytes(audio)
+            if replies:
+                replies.save(audio)
             if not args.no_play:
                 await play_audio(audio, args.output_device)
         except (YandexAliceClientError, OSError, TimeoutError) as error:
@@ -105,7 +105,6 @@ async def run_voice(args, token) -> None:
                 file=sys.stderr,
                 flush=True,
             )
-        turns += 1
         gate.until = (audio_time if args.file else loop.time()) + args.follow_up
         return args.once
 
