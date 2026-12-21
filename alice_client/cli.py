@@ -15,6 +15,7 @@ from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 
+from . import AliceConnectionError
 from .asr import YandexASRClient
 from .audio import input_chunks, play_audio
 from .auth import OAuthToken, TokenStore, YandexAuth, check_access, get_token
@@ -97,18 +98,25 @@ async def run_chat(args: argparse.Namespace, token: str | None) -> None:
                 if not text:
                     continue
             # Request speech separately for servers that omit inline audio.
-            result = await client.send_text(text, is_tts_response=False)
-            payload = result["response_payload"]
-            text_output = response_text(payload, require_text=args.audio)
-            print(
-                json.dumps(payload, ensure_ascii=False) if args.json else f"Алиса › {text_output}"
-            )
-            if args.audio:
-                audio = result["audio"] or await client.tts(text_output)
-                index += 1
-                output = args.output or Path("responses") / f"reply-{index:03d}.opus"
-                path = save_audio_to_file(audio, output)
-                print(f"Аудио: {path}", file=sys.stderr if args.json else sys.stdout)
+            try:
+                result = await client.send_text(text, is_tts_response=False)
+                payload = result["response_payload"]
+                text_output = response_text(payload, require_text=args.audio)
+                print(
+                    json.dumps(payload, ensure_ascii=False)
+                    if args.json
+                    else f"Алиса › {text_output}"
+                )
+                if args.audio:
+                    audio = result["audio"] or await client.tts(text_output)
+                    index += 1
+                    output = args.output or Path("responses") / f"reply-{index:03d}.opus"
+                    path = save_audio_to_file(audio, output)
+                    print(f"Аудио: {path}", file=sys.stderr if args.json else sys.stdout)
+            except AliceConnectionError as error:
+                if args.text is not None:
+                    raise
+                print(error, file=sys.stderr)
             if args.text is not None:
                 return
 
@@ -127,7 +135,13 @@ async def run_tts(args: argparse.Namespace, token: str | None) -> None:
                     continue
             else:
                 text = args.text
-            audio = await client.tts(text, voice=args.voice, lang=args.lang)
+            try:
+                audio = await client.tts(text, voice=args.voice, lang=args.lang)
+            except AliceConnectionError as error:
+                if args.text is not None:
+                    raise
+                print(error, file=sys.stderr)
+                continue
             print(f"Аудио: {save_audio_to_file(audio, args.output)}")
             if args.play:
                 await play_audio(audio, args.output_device)

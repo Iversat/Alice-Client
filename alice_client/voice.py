@@ -64,6 +64,7 @@ async def run_local_asr(args, token=None) -> None:
 
 
 async def run_voice(args, token) -> None:
+    from . import AliceConnectionError
     from .cli import response_text
 
     recognizer = LocalRecognizer(args.lang, args.model)
@@ -85,10 +86,17 @@ async def run_voice(args, token) -> None:
         if command.casefold().strip(" .!?") in {"выход", "заверши разговор", "quit", "exit"}:
             return True
         print(f"Вы › {command}", flush=True)
-        if not client.connected:
+        if not client.connected and not client.reconnecting:
             await client.connect()
             await client.synchronize_state()
-        result = await client.send_text(command)
+        try:
+            result = await client.send_text(command)
+        except AliceConnectionError as error:
+            if args.once or args.file:
+                raise
+            print(error, file=sys.stderr)
+            gate.until = 0
+            return False
         answer = response_text(result["response_payload"], require_text=True)
         print(f"Алиса › {answer}", flush=True)
         try:
